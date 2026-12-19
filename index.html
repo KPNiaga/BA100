@@ -304,6 +304,7 @@
 
   <script>
     const CSV_URL = 'https://docs.google.com/spreadsheets/d/e/2PACX-1vRr1gwmMwZtk_2vDRoIdyFB3BDs2NrVkpXgfNnlxoG1NbMhW7DskfaeOG4mHqMAytgBEwd9GuYFoBd5/pub?gid=974125229&single=true&output=csv';
+    const APPS_SCRIPT_URL = 'https://script.google.com/a/macros/angkasa.coop/s/AKfycbwioZSq-KY07Daj2LI8eVUGriJJV3EQULT_CNkW8Z2vtp1X9JHQGs2hHW9mS0czRUQS/exec';
 
     let products = [];
     let selections = {}; // { [index]: { ctn: number, unit: number } }
@@ -755,6 +756,150 @@
         .replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;');
     }
+
+    function fileToBase64(file) {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          const result = String(reader.result || '');
+          const base64 = result.includes(',') ? result.split(',')[1] : result;
+          resolve(base64);
+        };
+        reader.onerror = reject;
+        reader.readAsDataURL(file);
+      });
+    }
+
+    // Form submit validation, upload to Apps Script & summary modal
+    preorderFormEl.addEventListener('submit', async (e) => {
+      e.preventDefault();
+
+      const { items, originalTotal, savings, grandTotal } = computeTotals();
+      if (items.length === 0) {
+        showBanner('error', 'Sila pilih sekurang-kurangnya satu SKU sebelum menghantar.');
+        return;
+      }
+      if (!receiptFile) {
+        showBanner('error', 'Resit bayaran wajib dimuat naik sebelum tempahan boleh dihantar.');
+        return;
+      }
+
+      const formData = new FormData(preorderFormEl);
+      const requiredFields = ['namaPenuh', 'noTelefon', 'emel', 'seksyen', 'kumpulan', 'tarikhDiperlukan'];
+      for (const field of requiredFields) {
+        const val = String(formData.get(field) || '').trim();
+        if (!val) {
+          showBanner('error', 'Sila lengkapkan semua ruangan Maklumat Peribadi yang bertanda *.');
+          document.getElementById(field)?.focus();
+          return;
+        }
+      }
+
+      if (!APPS_SCRIPT_URL || APPS_SCRIPT_URL.includes('PASTE_WEB_APP_URL_ANDA_DI_SINI')) {
+        showBanner('error', 'Sila masukkan URL Web App Google Apps Script pada pembolehubah APPS_SCRIPT_URL.');
+        return;
+      }
+
+      statusBannerEl.classList.add('hidden');
+      submitBtnEl.disabled = true;
+      const originalBtnHtml = submitBtnEl.innerHTML;
+      submitBtnEl.innerHTML = '<span>Menghantar Tempahan...</span>';
+
+      const namaPenuh = String(formData.get('namaPenuh')).trim();
+      const noTelefon = String(formData.get('noTelefon')).trim();
+      const emel = String(formData.get('emel')).trim();
+      const seksyen = String(formData.get('seksyen')).trim();
+      const kumpulan = String(formData.get('kumpulan')).trim();
+      const tarikhDiperlukan = String(formData.get('tarikhDiperlukan')).trim();
+
+      const lines = [
+        `KPNIAGA MARKET - PRE-ORDER BARANGAN BA100`,
+        `Nama: ${namaPenuh}`,
+        `Telefon: ${noTelefon}`,
+        `E-mel: ${emel}`,
+        `Seksyen/Bahagian: ${seksyen}`,
+        `Kumpulan: ${kumpulan}`,
+        `Tarikh Diperlukan: ${tarikhDiperlukan}`,
+        `Resit: ${receiptFile.name}`,
+        `--- Senarai Pesanan ---`,
+        ...items.map(({ product, ctn, unit, sellLine }) => {
+          const qtyParts = [];
+          if (ctn > 0) qtyParts.push(`${ctn} CTN`);
+          if (unit > 0) qtyParts.push(`${unit} Unit`);
+          return `- ${product.namaSku} (${qtyParts.join(' + ')}) = ${formatRM(sellLine)}`;
+        }),
+        `Jumlah Asal: ${formatRM(originalTotal)}`,
+        `Diskaun: -${formatRM(savings)}`,
+        `JUMLAH BAYAR: ${formatRM(grandTotal)}`
+      ];
+      lastOrderText = lines.join('\n');
+
+      try {
+        const base64 = await fileToBase64(receiptFile);
+        const payload = {
+          namaPenuh,
+          noTelefon,
+          emel,
+          seksyen,
+          kumpulan,
+          tarikhDiperlukan,
+          items: items.map(({ product, ctn, unit, sellLine }) => ({
+            namaSku: product.namaSku,
+            ctn,
+            unit,
+            sellLine
+          })),
+          originalTotal,
+          savings,
+          grandTotal,
+          receipt: {
+            fileName: receiptFile.name,
+            mimeType: receiptFile.type || 'application/octet-stream',
+            base64
+          }
+        };
+
+        // text/plain mengelakkan CORS preflight pada Apps Script Web App
+        const res = await fetch(APPS_SCRIPT_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify(payload)
+        });
+
+        const result = await res.json();
+        if (!result.ok) {
+          throw new Error(result.error || 'Ralat menyimpan tempahan.');
+        }
+
+        const savedLines = [
+          ...lines,
+          `Fail Drive: ${result.fileName || '-'}`,
+          `Pautan Resit: ${result.fileUrl || '-'}`
+        ];
+        lastOrderText = savedLines.join('\n');
+
+        modalOrderSummaryEl.innerHTML = savedLines
+          .map(line => `<div class="text-slate-700 break-all">${escapeHtml(line)}</div>`)
+          .join('');
+        successModalEl.classList.remove('hidden');
+
+        // Reset borang & pilihan selepas berjaya
+        preorderFormEl.reset();
+        selections = {};
+        receiptFile = null;
+        receiptPreviewEl.classList.add('hidden');
+        receiptImgPreviewEl.src = '';
+        renderProducts();
+        updateSummary();
+      } catch (err) {
+        console.error(err);
+        showBanner('error', 'Gagal menghantar tempahan ke Google Sheet/Drive: ' + (err.message || err));
+        const { items: currentItems } = computeTotals();
+        updateSubmitState(currentItems.length > 0);
+      } finally {
+        submitBtnEl.innerHTML = originalBtnHtml;
+      }
+    });
 
     searchSkuEl.addEventListener('input', renderProducts);
     refreshBtnEl.addEventListener('click', loadProducts);
